@@ -175,6 +175,10 @@ On Windows the logon trigger waits 30 seconds for the interactive desktop
 to settle before starting kagi. Manual starts are immediate. Run
 `kagi service install` again after updating to refresh an existing task.
 
+Windows also clears stale key state and reinstalls the keyboard hook on
+session unlock and sleep resume. An idle hook is periodically renewed so
+remapping can recover if Windows silently removes it.
+
 ### macOS permissions
 
 An event tap needs **Accessibility** *and* **Input Monitoring**, and macOS
