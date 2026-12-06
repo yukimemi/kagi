@@ -15,9 +15,7 @@ use anyhow::{Result, anyhow, bail};
 use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use windows_sys::Win32::Foundation::{
-    BOOL, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
@@ -40,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT,
     WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
+use windows_sys::core::BOOL;
 
 /// Stamped into `dwExtraInfo` of every event we inject, so the hook can
 /// recognise its own output and forward it without consulting the engine.

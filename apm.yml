@@ -9,6 +9,9 @@ description: |
   to `#main` so `apm install --update` always pulls the latest
   renri skill.
 author: yukimemi
+targets:
+  - claude
+  - gemini
 dependencies:
   apm:
     - yukimemi/renri#main
