@@ -854,21 +854,30 @@ impl NotificationWindow {
                 GetLastError()
             });
         }
-        let registered =
-            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
-        if !registered {
+        let mut window = Self {
+            hwnd,
+            registered: false,
+        };
+        window.register_session();
+        if !window.registered {
             eprintln!(
-                "kagi: WTSRegisterSessionNotification failed (error 0x{:08X})",
+                "kagi: WTSRegisterSessionNotification failed (error 0x{:08X}); will retry",
                 unsafe { GetLastError() }
             );
         }
-        let window = Self { hwnd, registered };
         if unsafe { SetTimer(hwnd, 1, RECOVERY_INTERVAL_MS, None) } == 0 {
             bail!("SetTimer failed (error 0x{:08X})", unsafe {
                 GetLastError()
             });
         }
         Ok(window)
+    }
+
+    fn register_session(&mut self) {
+        if !self.registered {
+            self.registered =
+                unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
+        }
     }
 }
 
@@ -888,16 +897,22 @@ fn recover_hook(hook: &mut HHOOK, proc: HOOKPROC, resumed: bool) {
         return;
     }
     HOOK_ACTIVE.set(false);
-    let was_installed = !hook.is_null() && uninstall(*hook);
-    if resumed || !was_installed {
+    if resumed {
         reset_input();
     }
-    *hook = match install(proc) {
-        Ok(new_hook) => new_hook,
+    // Install the replacement before removing the old hook: normal idle
+    // renewal must not leave a gap in capture. Both callbacks run on this
+    // thread, which does not retrieve messages during this replacement.
+    match install(proc) {
+        Ok(new_hook) => {
+            if !hook.is_null() && !uninstall(*hook) && !resumed {
+                reset_input();
+            }
+            *hook = new_hook;
+        }
         Err(err) => {
-            // The next timer interval retries, even if installation failed.
+            // Keep the previous hook; the next idle interval retries.
             eprintln!("kagi: hook recovery failed: {err:#}");
-            ptr::null_mut()
         }
     };
 }
@@ -918,7 +933,7 @@ fn install_ctrl_handler() -> Result<()> {
 /// Message pump. A low-level keyboard hook is dispatched while its thread
 /// retrieves messages, so this loop is what keeps the hook alive; it exits on
 /// the WM_QUIT posted by [`ctrl_handler`].
-fn pump(hook: &mut HHOOK, proc: HOOKPROC, window: &NotificationWindow) -> Result<()> {
+fn pump(hook: &mut HHOOK, proc: HOOKPROC, window: &mut NotificationWindow) -> Result<()> {
     let mut msg = MSG {
         hwnd: ptr::null_mut(),
         message: 0,
@@ -942,6 +957,7 @@ fn pump(hook: &mut HHOOK, proc: HOOKPROC, window: &NotificationWindow) -> Result
                 recover_hook(hook, proc, true);
             }
             _ if msg.hwnd == window.hwnd && msg.message == WM_TIMER => {
+                window.register_session();
                 recover_hook(hook, proc, false);
             }
             _ => {
@@ -970,12 +986,12 @@ pub fn run(engine: Engine, _config: &Config) -> Result<()> {
             emitter: WinEmitter::default(),
         });
     });
-    let window = NotificationWindow::new()?;
+    let mut window = NotificationWindow::new()?;
     install_ctrl_handler()?;
     let mut hook = install(Some(run_proc))?;
     println!("kagi: hook installed; Ctrl-C to stop");
 
-    let result = pump(&mut hook, Some(run_proc), &window);
+    let result = pump(&mut hook, Some(run_proc), &mut window);
 
     if !hook.is_null() {
         uninstall(hook);
@@ -986,12 +1002,12 @@ pub fn run(engine: Engine, _config: &Config) -> Result<()> {
 
 pub fn watch(_config: &Config) -> Result<()> {
     WATCH_MODS.with(|cell| cell.set(ModTracker::default()));
-    let window = NotificationWindow::new()?;
+    let mut window = NotificationWindow::new()?;
     install_ctrl_handler()?;
     let mut hook = install(Some(watch_proc))?;
     println!("kagi: watching keys; Ctrl-C to stop");
 
-    let result = pump(&mut hook, Some(watch_proc), &window);
+    let result = pump(&mut hook, Some(watch_proc), &mut window);
 
     if !hook.is_null() {
         uninstall(hook);
