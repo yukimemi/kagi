@@ -22,6 +22,9 @@ use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 // The tables below reference some seventy `VK_*` constants, so this module is
@@ -29,10 +32,13 @@ use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 // `INPUT`, `KEYBDINPUT`, the `KEYEVENTF_*` flags and `MapVirtualKeyW`.
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, HC_ACTION,
-    HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PostThreadMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, HC_ACTION, HHOOK, HOOKPROC,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT,
+    WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
 /// Stamped into `dwExtraInfo` of every event we inject, so the hook can
@@ -584,12 +590,22 @@ struct RunState {
     emitter: WinEmitter,
 }
 
+impl RunState {
+    fn reset(&mut self) {
+        self.engine.reset();
+        self.mods.clear();
+        self.emitter.held = HeldSides::default();
+    }
+}
+
 thread_local! {
     /// Only ever touched by the hook procedure and by `run`, both on the
     /// thread that installed the hook.
     static RUN_STATE: RefCell<Option<RunState>> = const { RefCell::new(None) };
     /// `watch` needs modifier state to name chords, but no engine.
     static WATCH_MODS: Cell<ModTracker> = Cell::new(ModTracker::default());
+    // A callback in the last timer interval proves the hook is still alive.
+    static HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Thread that runs the message pump, so the console control handler (which
@@ -612,8 +628,11 @@ extern "system" fn ctrl_handler(kind: u32) -> BOOL {
 }
 
 extern "system" fn run_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && handle(wparam as u32, lparam) {
-        return 1; // Non-zero swallows the event.
+    if code == HC_ACTION as i32 {
+        HOOK_ACTIVE.set(true);
+        if handle(wparam as u32, lparam) {
+            return 1; // Non-zero swallows the event.
+        }
     }
     // SAFETY: forwarding the very arguments we were handed; a null hook handle
     // is documented as "start from the beginning of the chain".
@@ -622,6 +641,7 @@ extern "system" fn run_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
 
 extern "system" fn watch_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        HOOK_ACTIVE.set(true);
         report(wparam as u32, lparam);
     }
     // `watch` never consumes: always fall through to the next hook.
@@ -751,10 +771,135 @@ fn install(proc: HOOKPROC) -> Result<HHOOK> {
     Ok(hook)
 }
 
-fn uninstall(hook: HHOOK) {
-    // SAFETY: `hook` came from SetWindowsHookExW on this thread and is
-    // unhooked exactly once, at the end of the pump that installed it.
-    let _ = unsafe { UnhookWindowsHookEx(hook) };
+fn uninstall(hook: HHOOK) -> bool {
+    // SAFETY: `hook` came from SetWindowsHookExW on this thread.
+    unsafe { UnhookWindowsHookEx(hook) != 0 }
+}
+
+const RECOVER: u32 = WM_APP;
+const RECOVERY_INTERVAL_MS: u32 = 10_000;
+
+fn reset_input() {
+    RUN_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.reset();
+        }
+    });
+    WATCH_MODS.set(ModTracker::default());
+}
+
+fn is_resume(message: u32, wparam: WPARAM) -> bool {
+    match message {
+        WM_WTSSESSION_CHANGE => matches!(
+            wparam as u32,
+            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+        ),
+        WM_POWERBROADCAST => wparam as u32 == PBT_APMRESUMEAUTOMATIC,
+        _ => false,
+    }
+}
+
+extern "system" fn notification_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if is_resume(message, wparam) {
+        // Defer recovery to the outer pump: a sent notification may arrive
+        // reentrantly during an IME call inside the hook.
+        unsafe { PostMessageW(hwnd, RECOVER, 0, 0) };
+        return 1;
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+struct NotificationWindow {
+    hwnd: HWND,
+    registered: bool,
+}
+
+impl NotificationWindow {
+    fn new() -> Result<Self> {
+        let module = unsafe { GetModuleHandleW(ptr::null()) };
+        let class = windows_sys::w!("kagi-notifications");
+        let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
+        wc.lpfnWndProc = Some(notification_proc);
+        wc.hInstance = module;
+        wc.lpszClassName = class;
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            bail!("RegisterClassW failed (error 0x{:08X})", unsafe {
+                GetLastError()
+            });
+        }
+        // A hidden top-level window (not HWND_MESSAGE) receives power broadcasts.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class,
+                class,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                module,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            bail!("CreateWindowExW failed (error 0x{:08X})", unsafe {
+                GetLastError()
+            });
+        }
+        let registered =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
+        if !registered {
+            eprintln!(
+                "kagi: WTSRegisterSessionNotification failed (error 0x{:08X})",
+                unsafe { GetLastError() }
+            );
+        }
+        let window = Self { hwnd, registered };
+        if unsafe { SetTimer(hwnd, 1, RECOVERY_INTERVAL_MS, None) } == 0 {
+            bail!("SetTimer failed (error 0x{:08X})", unsafe {
+                GetLastError()
+            });
+        }
+        Ok(window)
+    }
+}
+
+impl Drop for NotificationWindow {
+    fn drop(&mut self) {
+        if self.registered {
+            unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+        }
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+// Windows silently removes a timed-out low-level hook. Renew it after an
+// interval without callbacks, never injecting a probe key into the user's apps.
+fn recover_hook(hook: &mut HHOOK, proc: HOOKPROC, resumed: bool) {
+    if !resumed && HOOK_ACTIVE.replace(false) && !hook.is_null() {
+        return;
+    }
+    HOOK_ACTIVE.set(false);
+    let was_installed = !hook.is_null() && uninstall(*hook);
+    if resumed || !was_installed {
+        reset_input();
+    }
+    *hook = match install(proc) {
+        Ok(new_hook) => new_hook,
+        Err(err) => {
+            // The next timer interval retries, even if installation failed.
+            eprintln!("kagi: hook recovery failed: {err:#}");
+            ptr::null_mut()
+        }
+    };
 }
 
 fn install_ctrl_handler() -> Result<()> {
@@ -773,7 +918,7 @@ fn install_ctrl_handler() -> Result<()> {
 /// Message pump. A low-level keyboard hook is dispatched while its thread
 /// retrieves messages, so this loop is what keeps the hook alive; it exits on
 /// the WM_QUIT posted by [`ctrl_handler`].
-fn pump() -> Result<()> {
+fn pump(hook: &mut HHOOK, proc: HOOKPROC, window: &NotificationWindow) -> Result<()> {
     let mut msg = MSG {
         hwnd: ptr::null_mut(),
         message: 0,
@@ -793,7 +938,15 @@ fn pump() -> Result<()> {
                 let err = unsafe { GetLastError() };
                 bail!("GetMessageW failed (error 0x{err:08X})");
             }
-            _ => {}
+            _ if msg.hwnd == window.hwnd && msg.message == RECOVER => {
+                recover_hook(hook, proc, true);
+            }
+            _ if msg.hwnd == window.hwnd && msg.message == WM_TIMER => {
+                recover_hook(hook, proc, false);
+            }
+            _ => {
+                unsafe { DispatchMessageW(&msg) };
+            }
         }
     }
 }
@@ -817,25 +970,93 @@ pub fn run(engine: Engine, _config: &Config) -> Result<()> {
             emitter: WinEmitter::default(),
         });
     });
+    let window = NotificationWindow::new()?;
     install_ctrl_handler()?;
-    let hook = install(Some(run_proc))?;
+    let mut hook = install(Some(run_proc))?;
     println!("kagi: hook installed; Ctrl-C to stop");
 
-    let result = pump();
+    let result = pump(&mut hook, Some(run_proc), &window);
 
-    uninstall(hook);
+    if !hook.is_null() {
+        uninstall(hook);
+    }
     RUN_STATE.with(|cell| *cell.borrow_mut() = None);
     result
 }
 
 pub fn watch(_config: &Config) -> Result<()> {
     WATCH_MODS.with(|cell| cell.set(ModTracker::default()));
+    let window = NotificationWindow::new()?;
     install_ctrl_handler()?;
-    let hook = install(Some(watch_proc))?;
+    let mut hook = install(Some(watch_proc))?;
     println!("kagi: watching keys; Ctrl-C to stop");
 
-    let result = pump();
+    let result = pump(&mut hook, Some(watch_proc), &window);
 
-    uninstall(hook);
+    if !hook.is_null() {
+        uninstall(hook);
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Rule;
+
+    #[test]
+    fn recovery_clears_stale_win_and_swallowed_keys() {
+        let mut state = RunState {
+            engine: Engine::new(vec![Rule {
+                trigger: Chord {
+                    key: Key::Escape,
+                    mods: Mods::empty(),
+                },
+                wildcard_mods: false,
+                passthrough: false,
+                actions: vec![],
+                description: None,
+            }]),
+            mods: ModTracker::default(),
+            emitter: WinEmitter::default(),
+        };
+        assert!(matches!(
+            state.engine.on_key(Key::Escape, Mods::empty(), true),
+            Decision::Run { .. }
+        ));
+        state.engine.remap_event(Key::LeftMeta, true);
+        state.mods.update(Key::LeftMeta, true);
+        state.emitter.held.update(Key::LeftMeta, true);
+        assert_eq!(
+            state.engine.on_key(Key::Escape, state.mods.current(), true),
+            Decision::Pass
+        );
+
+        state.reset();
+        assert_eq!(state.emitter.held.mods(), Mods::empty());
+        assert_eq!(
+            state
+                .engine
+                .on_key(Key::Escape, state.mods.current(), false),
+            Decision::Pass
+        );
+        assert!(matches!(
+            state.engine.on_key(Key::Escape, state.mods.current(), true),
+            Decision::Run { .. }
+        ));
+    }
+
+    #[test]
+    fn unlock_and_resume_trigger_recovery() {
+        for event in [WTS_SESSION_UNLOCK, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT] {
+            assert!(is_resume(WM_WTSSESSION_CHANGE, event as WPARAM));
+        }
+        assert!(is_resume(
+            WM_POWERBROADCAST,
+            PBT_APMRESUMEAUTOMATIC as WPARAM
+        ));
+        assert!(!is_resume(WM_WTSSESSION_CHANGE, 0x7)); // WTS_SESSION_LOCK
+        assert!(!is_resume(WM_POWERBROADCAST, 0x4)); // PBT_APMSUSPEND
+        assert!(!is_resume(WM_KEYDOWN, WTS_SESSION_UNLOCK as WPARAM));
+    }
 }
